@@ -2594,6 +2594,7 @@ async def test_send_while_the_session_drops(mocker: MockerFixture) -> None:
 
 
 SESSION_LOST = [
+    pytest.param(200, {"error_code": -2203}, id="plain-reply-2203"),
     pytest.param(500, b'{"error_code": -40420}', id="http-40420"),
     pytest.param(500, b'{"error_code": -40421}', id="http-40421"),
     pytest.param(500, b'{"err_code": -2402}', id="http-err_code-2402"),
