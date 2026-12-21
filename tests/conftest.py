@@ -268,3 +268,13 @@ def runner():
     runner = CliRunner(env=KASA_VARS)
 
     return runner
+
+
+@pytest.fixture(autouse=True)
+def _clear_tpap_login_guard():
+    """Each test starts with no remembered TPAP login failures."""
+    from kasa.transports.tpaptransport import _LoginGuard
+
+    _LoginGuard.clear()
+    yield
+    _LoginGuard.clear()
