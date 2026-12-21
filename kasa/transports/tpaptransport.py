@@ -47,7 +47,8 @@ import hmac
 import logging
 import secrets
 import ssl
-from dataclasses import replace
+import time
+from dataclasses import dataclass, replace
 from datetime import datetime
 from string import hexdigits
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -489,6 +490,115 @@ def _verify_dac(dac_ca: str, dac_ica: str, dac_proof: str, message: bytes) -> No
     public_key.verify(base64.b64decode(dac_proof), message, ec.ECDSA(hashes.SHA256()))
 
 
+@dataclass
+class _LoginGuardState:
+    """What one host has said about one set of credentials.
+
+    Kept for the whole process, not per transport, because callers (Home
+    Assistant's setup retries, per-module retries after a failed update)
+    create new transports and query again on their own schedule. Only the
+    device's answers to pake_share count toward its lockout, so only those
+    move this state.
+    """
+
+    rejected_until: float = 0.0
+    blocked_until: float = 0.0
+    failures: int = 0
+    next_attempt: float = 0.0
+
+
+class _LoginGuard:
+    """Refuse logins that would only add to a device's lockout count.
+
+    * A rejected proof (wrong password) stops all further logins with the
+      same credentials to that host for ``REJECTED_SECONDS``. New credentials
+      are a new key, so re-entering a corrected password works at once.
+    * A locked device is left alone until its announced lock ends.
+    * ``remainAttempts`` at or below ``MIN_REMAINING_ATTEMPTS`` is treated
+      like a rejection, so the guard never spends the device's last tries.
+    * Other errors to pake_share back off exponentially.
+    """
+
+    REJECTED_SECONDS: ClassVar[float] = 30 * 60
+    DEFAULT_BLOCK_SECONDS: ClassVar[float] = 30 * 60
+    MIN_REMAINING_ATTEMPTS: ClassVar[int] = 3
+    BACKOFF_BASE_SECONDS: ClassVar[float] = 30
+    BACKOFF_MAX_SECONDS: ClassVar[float] = 60 * 60
+
+    _states: ClassVar[dict[tuple[str, str], _LoginGuardState]] = {}
+
+    @staticmethod
+    def key(host: str, username: str, secret: str) -> tuple[str, str]:
+        digest = hashlib.sha256(username.encode() + b"\0" + secret.encode()).hexdigest()
+        return host, digest
+
+    @classmethod
+    def _state(cls, key: tuple[str, str]) -> _LoginGuardState:
+        return cls._states.setdefault(key, _LoginGuardState())
+
+    @classmethod
+    def check(cls, key: tuple[str, str]) -> None:
+        """Raise instead of logging in when that could only cost attempts."""
+        state = cls._states.get(key)
+        if state is None:
+            return
+        now = time.monotonic()
+        host = key[0]
+        if now < state.blocked_until:
+            raise DeviceError(
+                f"Not logging in to {host}: the device is locked for another "
+                f"{int(state.blocked_until - now)} seconds",
+                error_code=SmartErrorCode.DEVICE_BLOCKED,
+            )
+        if now < state.rejected_until:
+            raise AuthenticationError(
+                f"Not logging in to {host}: it rejected these credentials "
+                f"{int(now - (state.rejected_until - cls.REJECTED_SECONDS))} "
+                "seconds ago; enter the correct password to try again",
+                error_code=SmartErrorCode.LOGIN_ERROR,
+            )
+        if now < state.next_attempt:
+            raise DeviceError(
+                f"Not logging in to {host} for another "
+                f"{int(state.next_attempt - now)} seconds after "
+                f"{state.failures} failed login(s)",
+                error_code=SmartErrorCode.DEVICE_BLOCKED,
+            )
+
+    @classmethod
+    def success(cls, key: tuple[str, str]) -> None:
+        cls._states.pop(key, None)
+
+    @classmethod
+    def rejected(cls, key: tuple[str, str]) -> None:
+        cls._state(key).rejected_until = time.monotonic() + cls.REJECTED_SECONDS
+
+    @classmethod
+    def blocked(cls, key: tuple[str, str], seconds: float | None) -> None:
+        cls._state(key).blocked_until = time.monotonic() + (
+            seconds if seconds and seconds > 0 else cls.DEFAULT_BLOCK_SECONDS
+        )
+
+    @classmethod
+    def failed(cls, key: tuple[str, str]) -> None:
+        state = cls._state(key)
+        state.failures += 1
+        delay = min(
+            cls.BACKOFF_BASE_SECONDS * 2 ** (state.failures - 1),
+            cls.BACKOFF_MAX_SECONDS,
+        )
+        state.next_attempt = time.monotonic() + delay
+
+    @classmethod
+    def clear(cls) -> None:
+        """Forget everything (for tests)."""
+        cls._states.clear()
+
+
+class _LowAttemptsError(AuthenticationError):
+    """The device has few login attempts left; stop before it locks."""
+
+
 class TpapTransport(BaseTransport):
     """Implementation of the TPAP encryption protocol.
 
@@ -572,6 +682,7 @@ class TpapTransport(BaseTransport):
         self._expected_dev_confirm: str | None = None
         self._dac_nonce_base64: str | None = None
         self._user_random: str | None = None
+        self._share_sent = False
         self._reset_state()
         _LOGGER.debug("Created TPAP transport for %s", self._host)
 
@@ -855,7 +966,22 @@ class TpapTransport(BaseTransport):
             msg = "Device blocked" + (
                 f" for {locked_minutes * 60} seconds" if locked_minutes else ""
             )
-            raise DeviceError(msg, error_code=SmartErrorCode.DEVICE_BLOCKED)
+            exc = DeviceError(msg, error_code=SmartErrorCode.DEVICE_BLOCKED)
+            exc.locked_seconds = (  # type: ignore[attr-defined]
+                locked_minutes * 60 if locked_minutes else None
+            )
+            raise exc
+        if (
+            remain_attempts is not None
+            and remain_attempts <= _LoginGuard.MIN_REMAINING_ATTEMPTS
+        ):
+            self._invalidate_session()
+            raise _LowAttemptsError(
+                f"Error in {step}: {host}: {error_code.name}({error_code.value}), "
+                f"only {remain_attempts} login attempts left before the device "
+                "locks; not trying again",
+                error_code=error_code,
+            )
 
         if step == "pake_share":
             self._invalidate_session()
@@ -904,8 +1030,16 @@ class TpapTransport(BaseTransport):
         ):  # pragma: no branch
             # Only the device's answer moves on to the next candidate, as in the
             # app; any other error ends the login
+            guard_key = _LoginGuard.key(
+                self._host,
+                self._get_register_username(),
+                candidate_secret,
+            )
+            _LoginGuard.check(guard_key)
             try:
-                await self.try_login(passcode_type, candidate_secret)
+                await self._guarded_try_login(
+                    guard_key, passcode_type, candidate_secret
+                )
             except _RetryableError as exc:
                 if not self.NEXT_CANDIDATE_ON_RETRYABLE_ERROR:
                     # The protocol logs in again
@@ -937,6 +1071,31 @@ class TpapTransport(BaseTransport):
                 self._host,
                 error,
             )
+
+    async def _guarded_try_login(
+        self, guard_key: tuple[str, str], passcode_type: str, candidate_secret: str
+    ) -> None:
+        """Run try_login and record what the device said in the login guard."""
+        self._share_sent = False
+        try:
+            await self.try_login(passcode_type, candidate_secret)
+        except DeviceError as exc:
+            if exc.error_code is SmartErrorCode.DEVICE_BLOCKED:
+                _LoginGuard.blocked(guard_key, getattr(exc, "locked_seconds", None))
+            elif isinstance(exc, _LowAttemptsError) or (
+                self._share_sent and isinstance(exc, AuthenticationError)
+            ):
+                _LoginGuard.rejected(guard_key)
+            elif self._share_sent:
+                _LoginGuard.failed(guard_key)
+            raise
+        except KasaException:
+            # No answer to pake_share: the device may have counted it
+            if self._share_sent:
+                _LoginGuard.failed(guard_key)
+            raise
+        else:
+            _LoginGuard.success(guard_key)
 
     async def try_login(self, passcode_type: str, candidate_secret: str) -> None:
         """Log in with one credential: pake_register, then pake_share.
@@ -973,6 +1132,7 @@ class TpapTransport(BaseTransport):
             self._dac_nonce_base64 = _b64(secrets.token_bytes(32))
             share_params["dac_nonce"] = self._dac_nonce_base64
 
+        self._share_sent = True
         try:
             share_result = await self._login(share_params, step_name="pake_share")
         except (TimeoutError, _ConnectionError) as exc:
