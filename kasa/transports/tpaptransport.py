@@ -506,6 +506,7 @@ class TpapTransport(BaseTransport):
     SESSION_LOST_ERROR_CODES = frozenset(
         {
             SmartErrorCode.TPAP_INVALID_ARG,
+            SmartErrorCode.STAT_ACCESS_ERROR,
             SmartErrorCode.ACCOUNT_ERROR,
             SmartErrorCode.TPAP_SLP_AUTH_TAG_SIG_FAIL,
             SmartErrorCode.TPAP_SESSION_TOKEN_INVALID,
